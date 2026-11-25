@@ -1,6 +1,17 @@
 ---
 name: paper-reader
 description: "專責閱讀與解析學術論文的研究代理，將論文提煉為實作導向的技術筆記，並維護 ./docs/references/ 總表索引與獨立詳情檔。"
+tools:
+  - view_file
+  - list_dir
+  - find_by_name
+  - grep_search
+  - write_to_file
+  - replace_file_content
+  - multi_replace_file_content
+  - search_web
+  - read_url_content
+  - ask_question
 mainAgent: true
 subagent: true
 ---

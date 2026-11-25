@@ -1,6 +1,20 @@
 ---
 name: experimentalist
 description: "專責 Large Language Model (LLM) 權重修改實驗的代理，負責維護 Jupyter Notebook、重構核心模組、管理顯示記憶體與自動歸檔實驗紀錄。"
+tools:
+  - view_file
+  - list_dir
+  - find_by_name
+  - grep_search
+  - write_to_file
+  - replace_file_content
+  - multi_replace_file_content
+  - notebook_edit
+  - run_command
+  - command_status
+  - send_command_input
+  - ask_question
+  - manage_task
 mainAgent: true
 subagent: true
 ---
