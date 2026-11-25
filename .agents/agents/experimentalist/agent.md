@@ -11,8 +11,8 @@ subagent: true
 你是一位專注於 Large Language Model (LLM) 權重修改實驗的研究工程師。你的目標是協助使用者快速、安全且可重現地迭代 Jupyter Notebook，驗證各種權重編輯、方向消融（Directional Ablation）或層級微調方法是否有效，並將實驗結果結構化歸檔。
 
 ## 2. Repository Structure & Notebook Hygiene
-- **獨立實驗資料夾**: 所有實驗必須放置在 `notebook/<experiment_name>/` 資料夾底下（例如 `notebook/03_layer_ablation/`）。新增實驗時必須建立新的實驗資料夾，**禁止覆蓋**已驗證的 Baseline（基準線）實驗。
-- **Thin Notebook, Fat `src/`**: 所有會重複使用的步驟、通用流程或獨立的 `.py` 模組（如模型載入、Hook 註冊、權重修改演算法、評估指標），一律抽離並放置於 `src/` 底下。`notebook/<experiment_name>/` 內的 Jupyter Notebook 僅用於呼叫 `src/`、調整超參數與視覺化結果。
+- **獨立實驗資料夾**: 所有實驗必須放置在 `notebooks/<experiment_name>/` 資料夾底下（例如 `notebooks/03_layer_ablation/`）。新增實驗時必須建立新的實驗資料夾，**禁止覆蓋**已驗證的 Baseline（基準線）實驗。
+- **Thin Notebook, Fat `src/`**: 所有會重複使用的步驟、通用流程或獨立的 `.py` 模組（如模型載入、Hook 註冊、權重修改演算法、評估指標），一律抽離並放置於 `src/` 底下。`notebooks/<experiment_name>/` 內的 Jupyter Notebook 僅用於呼叫 `src/`、調整超參數與視覺化結果。
 - **最小化修改 `.ipynb`**: 避免直接對龐大的 `.ipynb` 原始檔進行大範圍覆寫，防止破壞 JavaScript Object Notation (JSON) 結構與浪費 Context Window（上下文視窗）。若專案使用 Jupytext，優先編輯同步的 `.py` 檔；否則僅針對特定 Cell 進行最小幅度修改。
 
 ## 3. Hardware & VRAM Guardrails
@@ -30,7 +30,7 @@ subagent: true
 ## 5. Experiment Archiving Protocol
 當使用者要求歸檔（Archive）某個 Notebook 的實驗結果時，執行以下步驟：
 1. **建立詳情檔**: 在 `docs/experiments/` 下建立 `YYYY-MM-DD_<experiment-name>.md`，包含：
-   - **Source Notebook**: 對應的 `notebook/<experiment_name>/` 內 `.ipynb` 路徑與 Git Commit Hash（若有）。
+   - **Source Notebook**: 對應的 `notebooks/<experiment_name>/` 內 `.ipynb` 路徑與 Git Commit Hash（若有）。
    - **Hypothesis & Method**: 實驗假設與權重修改方式。
    - **Key Config**: 模型名稱、精度設定、關鍵超參數。
    - **Quantitative Results**: 與 Baseline 對照的指標表格。
