@@ -1,0 +1,40 @@
+{
+  "version": 5,
+  "created_at": 1795585380821,
+  "file_count": 2,
+  "symbol_count": 3,
+  "extractor": 3,
+  "workspace": "/home/yfhd/Documents/Github/winston-experiment",
+  "files": [
+    { "p": "README.md", "m": 1795585374226478539, "b": 120 },
+    { "p": "docs/INIT.md", "m": 1795585166833397986, "b": 1434 }
+  ],
+  "outlines": {
+    "1": {
+      "lang": 37,
+      "bytes": 1434,
+      "lines": 22,
+      "symbols": [
+        { "n": "專案環境初始化指南", "k": 11, "s": 0, "e": 1, "v": 0, "f": 0 },
+        { "n": "給 Agent 的提示詞", "k": 11, "s": 4, "e": 5, "v": 0, "f": 0 }
+      ],
+      "imports": [],
+      "calls": [],
+      "loops": [],
+      "blocks": []
+    },
+    "0": {
+      "lang": 37,
+      "bytes": 120,
+      "lines": 5,
+      "symbols": [
+        { "n": "Winston Laboratory", "k": 11, "s": 0, "e": 1, "v": 0, "f": 0 }
+      ],
+      "imports": [],
+      "calls": [],
+      "loops": [],
+      "blocks": []
+    }
+  },
+  "deps": []
+}

@@ -1,0 +1,18 @@
+repos:
+  # 基礎檔案與格式檢查
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=5000"] # 阻擋超過 5 MB 的檔案，避免誤傳資料集或模型權重
+      - id: check-yaml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+
+  # 自動清除 Jupyter Notebook 的輸出結果與環境差異
+  - repo: https://github.com/kynan/nbstripout
+    rev: 0.8.1
+    hooks:
+      - id: nbstripout
+        # 額外清除核心與語言資訊，避免組員間因虛擬環境名稱不同產生無意義的差異
+        args: ["--extra-keys", "metadata.kernelspec metadata.language_info"]
