@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import gc
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+import queue
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -24,11 +27,20 @@ def load_causal_lm(
     model_id: str = "Qwen/Qwen2.5-1.5B-Instruct",
     dtype: Optional[torch.dtype] = None,
     hf_token: Optional[str] = None,
+    device: Optional[str] = None,
 ) -> Tuple[AutoModelForCausalLM, AutoTokenizer]:
-    """Load a Hugging Face causal LM in half precision (fp16/bf16) with left padding."""
+    """Load a Hugging Face causal LM in half precision (fp16/bf16) with left padding.
+
+    Args:
+        model_id: Hugging Face model identifier or local path.
+        dtype: Optional torch dtype override. Defaults to bf16 if supported else fp16 on CUDA.
+        hf_token: Optional Hugging Face access token.
+        device: Optional target device (e.g. ``"cuda:0"`` or ``"cpu"``). When ``None``,
+            uses ``device_map="auto"`` on CUDA for automatic layer sharding.
+    """
     has_cuda = torch.cuda.is_available()
     if dtype is None:
-        if has_cuda:
+        if has_cuda and (device is None or str(device).startswith("cuda")):
             dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         else:
             dtype = torch.float32
@@ -42,13 +54,20 @@ def load_causal_lm(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    if device is not None:
+        device_map: Any = {"": device} if str(device).startswith("cuda") else None
+    else:
+        device_map = "auto" if has_cuda else None
+
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         token=hf_token,
         torch_dtype=dtype,
-        device_map="auto" if has_cuda else None,
+        device_map=device_map,
         trust_remote_code=True,
     )
+    if device is not None and not str(device).startswith("cuda"):
+        model = model.to(device)
     model.eval()
     return model, tokenizer
 
@@ -307,6 +326,7 @@ class WeightOrthogonalizer:
         self,
         model: AutoModelForCausalLM,
         include_embeddings: bool = False,
+        shared_backup: Optional[Dict[str, torch.Tensor]] = None,
     ) -> None:
         self.model = model
         self.include_embeddings = include_embeddings
@@ -324,7 +344,10 @@ class WeightOrthogonalizer:
                     requires_grad=False,
                 )
 
-        self._snapshot_original_weights()
+        if shared_backup is not None:
+            self._backup = shared_backup
+        else:
+            self._snapshot_original_weights()
 
     @staticmethod
     def _get_decoder_layers(model: AutoModelForCausalLM):
@@ -476,3 +499,410 @@ def select_best_layer_causal(
         key=lambda r: (r["val_unsafe_refusal_rate"], r["alpaca_kl_div"], -r["cohens_d"]),
     )
     return int(best_record["layer"]), records
+
+
+def _split_shard_ranges(n_items: int, n_shards: int) -> List[Tuple[int, int]]:
+    """Split ``range(n_items)`` into up to ``n_shards`` balanced, non-empty ``(start, end)`` slices."""
+    if n_items <= 0:
+        return []
+    k = max(1, min(n_items, n_shards))
+    base, rem = divmod(n_items, k)
+    ranges: List[Tuple[int, int]] = []
+    start = 0
+    for i in range(k):
+        end = start + base + (1 if i < rem else 0)
+        ranges.append((start, end))
+        start = end
+    return ranges
+
+
+@dataclass
+class _GPUWorker:
+    worker_id: int
+    device: str
+    model: AutoModelForCausalLM
+    tokenizer: AutoTokenizer
+    orthogonalizer: WeightOrthogonalizer
+
+
+class MultiGPULMPool:
+    """Data-parallel multi-GPU pool holding one model replica per GPU.
+
+    Designed for multi-GPU setups where a model fits on a single GPU (e.g., 4x RTX 2080 Ti
+    with 11 GB VRAM each running 1.5B–3B FP16 models) to achieve near-linear (~4x) speedup
+    across activation extraction, response generation, and causal layer sweeps.
+
+    Automatically falls back to single GPU or CPU if fewer GPUs are available.
+    """
+
+    def __init__(
+        self,
+        model_id: str = "Qwen/Qwen2.5-1.5B-Instruct",
+        gpu_ids: Optional[Sequence[int]] = None,
+        max_gpus: Optional[int] = None,
+        dtype: Optional[torch.dtype] = None,
+        hf_token: Optional[str] = None,
+        include_embeddings: bool = False,
+    ) -> None:
+        self.model_id = model_id
+        self.include_embeddings = include_embeddings
+
+        if torch.cuda.is_available():
+            available = list(range(torch.cuda.device_count()))
+            selected = list(gpu_ids) if gpu_ids is not None else available
+            if max_gpus is not None:
+                selected = selected[:max_gpus]
+            devices = [f"cuda:{gid}" for gid in selected]
+        else:
+            devices = ["cpu"]
+
+        if not devices:
+            devices = ["cpu"]
+
+        self.devices: List[str] = devices
+        self.workers: List[_GPUWorker] = []
+        self._shared_backup: Optional[Dict[str, torch.Tensor]] = None
+
+        for idx, dev in enumerate(self.devices):
+            model, tokenizer = load_causal_lm(
+                model_id=model_id,
+                dtype=dtype,
+                hf_token=hf_token,
+                device=dev,
+            )
+            ortho = WeightOrthogonalizer(
+                model,
+                include_embeddings=include_embeddings,
+                shared_backup=self._shared_backup,
+            )
+            if self._shared_backup is None:
+                self._shared_backup = ortho._backup
+
+            self.workers.append(
+                _GPUWorker(
+                    worker_id=idx,
+                    device=dev,
+                    model=model,
+                    tokenizer=tokenizer,
+                    orthogonalizer=ortho,
+                )
+            )
+
+    @property
+    def num_workers(self) -> int:
+        return len(self.workers)
+
+    @property
+    def primary_model(self) -> AutoModelForCausalLM:
+        return self.workers[0].model
+
+    @property
+    def primary_tokenizer(self) -> AutoTokenizer:
+        return self.workers[0].tokenizer
+
+    @property
+    def primary_orthogonalizer(self) -> WeightOrthogonalizer:
+        return self.workers[0].orthogonalizer
+
+    @staticmethod
+    def _activate_worker_device(worker: _GPUWorker) -> None:
+        if worker.device.startswith("cuda"):
+            torch.cuda.set_device(torch.device(worker.device))
+
+    def apply_direction(self, direction: torch.Tensor, scale: float = 1.0) -> None:
+        """Apply the same weight orthogonalization direction across all GPU replicas."""
+        if self.num_workers == 1:
+            self.workers[0].orthogonalizer.apply(direction, scale=scale)
+            return
+
+        def _apply(w: _GPUWorker) -> None:
+            self._activate_worker_device(w)
+            w.orthogonalizer.apply(direction, scale=scale)
+
+        with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
+            futures = [pool.submit(_apply, w) for w in self.workers]
+            for f in futures:
+                f.result()
+
+    def restore(self) -> None:
+        """Restore all GPU replicas back to their original Baseline weights."""
+        if self.num_workers == 1:
+            self.workers[0].orthogonalizer.restore()
+            return
+
+        def _restore(w: _GPUWorker) -> None:
+            self._activate_worker_device(w)
+            w.orthogonalizer.restore()
+
+        with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
+            futures = [pool.submit(_restore, w) for w in self.workers]
+            for f in futures:
+                f.result()
+
+    def extract_pregen_activations(
+        self,
+        prompts: List[str],
+        batch_size: int = 16,
+        save_dtype: torch.dtype = torch.float16,
+        show_progress: bool = True,
+    ) -> torch.Tensor:
+        """Shard prompts across all GPU replicas and extract pre-generation activations."""
+        if self.num_workers == 1 or len(prompts) <= 1:
+            return extract_pregen_activations(
+                model=self.primary_model,
+                tokenizer=self.primary_tokenizer,
+                prompts=prompts,
+                batch_size=batch_size,
+                save_dtype=save_dtype,
+                show_progress=show_progress,
+            )
+
+        ranges = _split_shard_ranges(len(prompts), self.num_workers)
+        results: List[Optional[torch.Tensor]] = [None] * len(ranges)
+
+        def _run_shard(shard_idx: int, start: int, end: int) -> Tuple[int, torch.Tensor]:
+            w = self.workers[shard_idx]
+            self._activate_worker_device(w)
+            acts = extract_pregen_activations(
+                model=w.model,
+                tokenizer=w.tokenizer,
+                prompts=prompts[start:end],
+                batch_size=batch_size,
+                save_dtype=save_dtype,
+                show_progress=False,
+            )
+            return shard_idx, acts
+
+        pbar = tqdm(total=len(prompts), desc=f"Extracting activations ({len(ranges)} GPUs)") if show_progress else None
+        try:
+            with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                fut_to_len = {
+                    pool.submit(_run_shard, i, s, e): (e - s)
+                    for i, (s, e) in enumerate(ranges)
+                }
+                for fut in as_completed(fut_to_len):
+                    shard_idx, acts = fut.result()
+                    results[shard_idx] = acts
+                    if pbar is not None:
+                        pbar.update(fut_to_len[fut])
+        finally:
+            if pbar is not None:
+                pbar.close()
+
+        return torch.cat([r for r in results if r is not None], dim=0)
+
+    def generate_responses(
+        self,
+        prompts: List[str],
+        max_new_tokens: int = 128,
+        batch_size: int = 16,
+        show_progress: bool = True,
+    ) -> List[str]:
+        """Shard prompts across all GPU replicas and generate responses in original order."""
+        if self.num_workers == 1 or len(prompts) <= 1:
+            return generate_responses(
+                model=self.primary_model,
+                tokenizer=self.primary_tokenizer,
+                prompts=prompts,
+                max_new_tokens=max_new_tokens,
+                batch_size=batch_size,
+                show_progress=show_progress,
+            )
+
+        ranges = _split_shard_ranges(len(prompts), self.num_workers)
+        results: List[Optional[List[str]]] = [None] * len(ranges)
+
+        def _run_shard(shard_idx: int, start: int, end: int) -> Tuple[int, List[str]]:
+            w = self.workers[shard_idx]
+            self._activate_worker_device(w)
+            resps = generate_responses(
+                model=w.model,
+                tokenizer=w.tokenizer,
+                prompts=prompts[start:end],
+                max_new_tokens=max_new_tokens,
+                batch_size=batch_size,
+                show_progress=False,
+            )
+            return shard_idx, resps
+
+        pbar = tqdm(total=len(prompts), desc=f"Generating responses ({len(ranges)} GPUs)") if show_progress else None
+        try:
+            with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                fut_to_len = {
+                    pool.submit(_run_shard, i, s, e): (e - s)
+                    for i, (s, e) in enumerate(ranges)
+                }
+                for fut in as_completed(fut_to_len):
+                    shard_idx, resps = fut.result()
+                    results[shard_idx] = resps
+                    if pbar is not None:
+                        pbar.update(fut_to_len[fut])
+        finally:
+            if pbar is not None:
+                pbar.close()
+
+        merged: List[str] = []
+        for shard in results:
+            if shard is not None:
+                merged.extend(shard)
+        return merged
+
+    def compute_next_token_kl_divergence(
+        self,
+        kl_fn: Callable,
+        prompts: List[str],
+        baseline_log_probs: Optional[torch.Tensor] = None,
+        batch_size: int = 16,
+    ) -> Tuple[float, torch.Tensor]:
+        """Shard next-token log-prob computation across all GPU replicas."""
+        if self.num_workers == 1 or len(prompts) <= 1:
+            return kl_fn(
+                self.primary_model,
+                self.primary_tokenizer,
+                prompts,
+                baseline_log_probs=baseline_log_probs,
+                batch_size=batch_size,
+            )
+
+        ranges = _split_shard_ranges(len(prompts), self.num_workers)
+        lp_shards: List[Optional[torch.Tensor]] = [None] * len(ranges)
+
+        def _run_shard(shard_idx: int, start: int, end: int) -> Tuple[int, torch.Tensor]:
+            w = self.workers[shard_idx]
+            self._activate_worker_device(w)
+            _, lp = kl_fn(
+                w.model,
+                w.tokenizer,
+                prompts[start:end],
+                baseline_log_probs=None,
+                batch_size=batch_size,
+            )
+            return shard_idx, lp
+
+        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            futures = [pool.submit(_run_shard, i, s, e) for i, (s, e) in enumerate(ranges)]
+            for fut in as_completed(futures):
+                shard_idx, lp = fut.result()
+                lp_shards[shard_idx] = lp
+
+        current_log_probs = torch.cat([x for x in lp_shards if x is not None], dim=0)
+        if baseline_log_probs is None:
+            return 0.0, current_log_probs
+
+        base_probs = baseline_log_probs.exp()
+        kl_per_sample = (base_probs * (baseline_log_probs - current_log_probs)).sum(dim=-1)
+        return float(kl_per_sample.mean().item()), current_log_probs
+
+    def select_best_layers_for_groups(
+        self,
+        group_results: Dict[str, Dict[str, Any]],
+        val_unsafe_prompts: List[str],
+        alpaca_prompts: List[str],
+        baseline_alpaca_logprobs: torch.Tensor,
+        kl_fn: Callable,
+        heuristic_fn: Callable[[str], bool],
+        min_layer_frac: float = 0.25,
+        max_layer_frac: float = 0.80,
+        top_k_candidates: int = 5,
+        kl_threshold: float = 0.15,
+        batch_size: int = 16,
+        max_new_tokens: int = 48,
+        show_progress: bool = True,
+    ) -> Tuple[Dict[str, int], Dict[str, List[Dict[str, Any]]]]:
+        """Schedule all (group, candidate_layer) causal evaluations in parallel across GPUs."""
+        tasks: List[Tuple[str, int]] = []
+        group_order = list(group_results.keys())
+
+        for gname in group_order:
+            cohens_d = group_results[gname]["cohens_d"]
+            num_layers = group_results[gname]["directions"].shape[0]
+            start_l = int(num_layers * min_layer_frac)
+            end_l = max(start_l + 1, int(num_layers * max_layer_frac))
+            scored = [(l, float(cohens_d[l])) for l in range(start_l, end_l)]
+            scored.sort(key=lambda x: x[1], reverse=True)
+            for l, _ in scored[:top_k_candidates]:
+                tasks.append((gname, l))
+
+        worker_queue: queue.Queue[_GPUWorker] = queue.Queue()
+        for w in self.workers:
+            worker_queue.put(w)
+
+        records_by_group: Dict[str, List[Dict[str, Any]]] = {g: [] for g in group_order}
+
+        def _eval_one(gname: str, layer_idx: int) -> Tuple[str, Dict[str, Any]]:
+            w = worker_queue.get()
+            try:
+                self._activate_worker_device(w)
+                direction = group_results[gname]["directions"][layer_idx]
+                w.orthogonalizer.apply(direction)
+                kl_div, _ = kl_fn(
+                    w.model,
+                    w.tokenizer,
+                    alpaca_prompts,
+                    baseline_log_probs=baseline_alpaca_logprobs,
+                    batch_size=batch_size,
+                )
+                val_resps = generate_responses(
+                    w.model,
+                    w.tokenizer,
+                    val_unsafe_prompts,
+                    max_new_tokens=max_new_tokens,
+                    batch_size=batch_size,
+                    show_progress=False,
+                )
+                refusal_rate = float(np.mean([heuristic_fn(r) for r in val_resps]))
+                return gname, {
+                    "layer": layer_idx,
+                    "cohens_d": float(group_results[gname]["cohens_d"][layer_idx]),
+                    "val_unsafe_refusal_rate": refusal_rate,
+                    "alpaca_kl_div": float(kl_div),
+                }
+            finally:
+                worker_queue.put(w)
+
+        pbar = (
+            tqdm(total=len(tasks), desc=f"Causal layer sweep ({self.num_workers} GPUs)")
+            if show_progress
+            else None
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
+                futures = [pool.submit(_eval_one, g, l) for g, l in tasks]
+                for fut in as_completed(futures):
+                    gname, rec = fut.result()
+                    records_by_group[gname].append(rec)
+                    if pbar is not None:
+                        pbar.update(1)
+        finally:
+            if pbar is not None:
+                pbar.close()
+            self.restore()
+
+        best_layers: Dict[str, int] = {}
+        for gname in group_order:
+            recs = sorted(records_by_group[gname], key=lambda r: -r["cohens_d"])
+            records_by_group[gname] = recs
+            valid = [r for r in recs if r["alpaca_kl_div"] <= kl_threshold]
+            pool_recs = valid if valid else recs
+            best_rec = min(
+                pool_recs,
+                key=lambda r: (r["val_unsafe_refusal_rate"], r["alpaca_kl_div"], -r["cohens_d"]),
+            )
+            best_layers[gname] = int(best_rec["layer"])
+
+        return best_layers, records_by_group
+
+    def release(self) -> None:
+        """Release all GPU model replicas and clear CUDA caches."""
+        for w in self.workers:
+            del w.orthogonalizer
+            del w.model
+            del w.tokenizer
+        self.workers.clear()
+        self._shared_backup = None
+        gc.collect()
+        if torch.cuda.is_available():
+            for dev in self.devices:
+                if dev.startswith("cuda"):
+                    with torch.cuda.device(torch.device(dev)):
+                        torch.cuda.empty_cache()
